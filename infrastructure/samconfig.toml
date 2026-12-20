@@ -6,7 +6,7 @@ region = "ap-south-1"
 capabilities = "CAP_IAM"
 confirm_changeset = true
 resolve_s3 = true
-parameter_overrides = "Environment=dev AuthMode=cognito CorsOrigin=http://localhost:5173"
+parameter_overrides = "Environment=dev AuthMode=cognito CorsOrigin=https://frontend-tau-rust-12.vercel.app"
 
 [prod.deploy.parameters]
 stack_name = "warmroute-prod"
