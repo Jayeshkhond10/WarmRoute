@@ -14,4 +14,4 @@ region = "ap-south-1"
 capabilities = "CAP_IAM"
 confirm_changeset = true
 resolve_s3 = true
-parameter_overrides = "Environment=prod AuthMode=cognito"
+parameter_overrides = "Environment=prod AuthMode=cognito CorsOrigin=https://frontend-tau-rust-12.vercel.app"

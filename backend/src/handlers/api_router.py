@@ -1250,6 +1250,19 @@ def _is_aws_connectivity_error(exc: Exception) -> bool:
     return False
 
 
+def _extract_request_id(event: dict[str, Any], context: Any) -> str | None:
+    """Safely extract a correlation/request ID from API Gateway event or Lambda context."""
+    request_ctx = event.get("requestContext")
+    if isinstance(request_ctx, dict):
+        req_id = request_ctx.get("requestId")
+        if isinstance(req_id, str) and req_id.strip():
+            return req_id.strip()[:64]
+    lambda_req_id = getattr(context, "aws_request_id", None)
+    if isinstance(lambda_req_id, str) and lambda_req_id.strip():
+        return lambda_req_id.strip()[:64]
+    return None
+
+
 def handler(event: dict[str, Any], context: Any = None) -> dict[str, Any]:
     """Primary AWS Lambda entrypoint behind Amazon API Gateway."""
     method, path = _extract_method_and_path(event)
@@ -1320,13 +1333,43 @@ def handler(event: dict[str, Any], context: Any = None) -> dict[str, Any]:
 
         raise NotFoundError(f"Endpoint not found: {method} {path}")
     except Exception as exc:
+        request_id = _extract_request_id(event, context)
+        exc_type = type(exc).__name__
         if _is_aws_connectivity_error(exc):
-            logger.error("AWS backend failure for %s %s: %s", method, path, exc)
+            if request_id:
+                logger.error(
+                    "AWS backend failure for %s %s (exception=%s, request_id=%s)",
+                    method,
+                    path,
+                    exc_type,
+                    request_id,
+                )
+            else:
+                logger.error(
+                    "AWS backend failure for %s %s (exception=%s)",
+                    method,
+                    path,
+                    exc_type,
+                )
             return error_response(
                 ServiceUnavailableError(
                     "Unable to reach the configured AWS data service. Please verify AWS connectivity and try again."
                 )
             )
         if not hasattr(exc, "status_code"):
-            logger.exception("Unhandled error for %s %s", method, path)
+            if request_id:
+                logger.error(
+                    "Unhandled internal error for %s %s (exception=%s, request_id=%s)",
+                    method,
+                    path,
+                    exc_type,
+                    request_id,
+                )
+            else:
+                logger.error(
+                    "Unhandled internal error for %s %s (exception=%s)",
+                    method,
+                    path,
+                    exc_type,
+                )
         return error_response(exc)

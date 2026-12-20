@@ -20,11 +20,14 @@ class _DecimalEncoder(json.JSONEncoder):
 
 
 def _cors_headers() -> dict[str, str]:
-    origin = get_settings().cors_origin
+    settings = get_settings()
+    allow_headers = "Content-Type,Authorization"
+    if settings.is_demo:
+        allow_headers = "Content-Type,Authorization,X-Demo-Role,X-Demo-User-Id,X-Demo-User-Name"
     return {
         "Content-Type": "application/json",
-        "Access-Control-Allow-Origin": origin,
-        "Access-Control-Allow-Headers": "Content-Type,Authorization,X-Demo-Role,X-Demo-User-Id,X-Demo-User-Name",
+        "Access-Control-Allow-Origin": settings.cors_origin,
+        "Access-Control-Allow-Headers": allow_headers,
         "Access-Control-Allow-Methods": "GET,POST,PUT,PATCH,DELETE,OPTIONS",
         "X-Content-Type-Options": "nosniff",
         "Cache-Control": "no-store",

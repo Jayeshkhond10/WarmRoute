@@ -36,7 +36,11 @@ def _set_valid_prod_env(monkeypatch, *, table_name="warmroute-prod-main"):
     monkeypatch.setenv("AUTH_MODE", "cognito")
     monkeypatch.setenv("COGNITO_USER_POOL_ID", "ap-south-1_TestPool1")
     monkeypatch.setenv("COGNITO_CLIENT_ID", "testclientid1234567890")
-    monkeypatch.setenv("QR_SIGNING_SECRET", "prod-secret-at-least-32-chars-long!!")
+    monkeypatch.setenv(
+        "QR_SIGNING_SECRET_ARN",
+        "arn:aws:secretsmanager:ap-south-1:123456789012:secret:warmroute-prod-qr-signing-secret-AbCdEf",
+    )
+    monkeypatch.delenv("QR_SIGNING_SECRET", raising=False)
     monkeypatch.setenv("DEMO_MODE", "false")
     monkeypatch.setenv("SEED_DEMO_DATA", "false")
     monkeypatch.delenv("S3_BUCKET", raising=False)
@@ -52,10 +56,13 @@ def test_production_rejects_demo_and_memory_configuration(monkeypatch):
     monkeypatch.setenv("DYNAMODB_TABLE", "")
     monkeypatch.setenv("COGNITO_USER_POOL_ID", "")
     monkeypatch.setenv("COGNITO_CLIENT_ID", "")
+    monkeypatch.delenv("QR_SIGNING_SECRET_ARN", raising=False)
     monkeypatch.setenv("QR_SIGNING_SECRET", DEFAULT_LOCAL_QR_SECRET)
 
     issues = validate_runtime_config(get_settings())
-    assert len(issues) >= 6
+    assert len(issues) >= 7
+    assert any("QR_SIGNING_SECRET_ARN" in i for i in issues)
+    assert any("Plaintext QR_SIGNING_SECRET" in i for i in issues)
 
     set_store_for_testing(None)
     try:
@@ -102,12 +109,14 @@ def test_production_integration_status_never_fakes_connected_on_failure(monkeypa
 
     monkeypatch.setattr("common.aws_services._probe_dynamodb", lambda *a: ("unavailable", "DynamoDB unreachable"))
     monkeypatch.setattr("common.aws_services._probe_cognito", lambda *a: ("unavailable", "Cognito unreachable"))
-    monkeypatch.setattr("common.aws_services._probe_s3", lambda *a: ("unavailable", "S3 unreachable"))
+
     monkeypatch.setattr("common.aws_services._probe_sns", lambda *a: ("unavailable", "SNS unreachable"))
 
     failed = get_integration_status(probe_live=True)
     assert failed["services"]["dynamodb"]["status"] == "unavailable"
     assert failed["services"]["cognito"]["status"] == "unavailable"
+    # S3 is configured but deliberately not live-probed (least-privilege mode).
+    assert failed["services"]["s3"]["status"] == "configured"
     assert failed["overall_status"] == "unavailable"
 
 

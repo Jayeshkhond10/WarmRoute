@@ -3,12 +3,21 @@
 from __future__ import annotations
 
 import logging
+import threading
 from typing import Any
 
-from .config import get_settings, validate_runtime_config
+from .config import (
+    DEFAULT_LOCAL_QR_SECRET,
+    MIN_QR_SECRET_LENGTH,
+    get_settings,
+    validate_runtime_config,
+)
 from .validation import ServiceUnavailableError, ValidationError, now_iso, sanitize_filename
 
 logger = logging.getLogger("warmroute.aws")
+
+_QR_SECRET_CACHE_LOCK = threading.Lock()
+_QR_SECRET_CACHE: dict[tuple[str, str], str] = {}
 
 ALLOWED_IMAGE_CONTENT_TYPES = {
     "image/jpeg": ".jpg",
@@ -22,14 +31,14 @@ def publish_notification(subject: str, message: str, metadata: dict[str, Any] | 
     settings = get_settings()
     if not settings.sns_topic_arn:
         if settings.is_production:
-            logger.warning("SNS topic ARN is not configured in PRODUCTION; notification not dispatched: %s", subject)
+            logger.warning("SNS topic ARN is not configured in PRODUCTION; notification not dispatched")
             return {
                 "channel": "sns",
                 "sent": False,
                 "error": "Amazon SNS topic is not configured",
                 "timestamp": now_iso(),
             }
-        logger.info("Local demo notification (SNS not configured): %s — %s", subject, message)
+        logger.info("Local demo notification recorded (SNS not configured; content omitted from logs)")
         return {
             "channel": "local_log",
             "sent": True,
@@ -57,7 +66,7 @@ def publish_notification(subject: str, message: str, metadata: dict[str, Any] | 
             "timestamp": now_iso(),
         }
     except Exception as exc:
-        logger.warning("SNS publish failed: %s", exc)
+        logger.warning("SNS publish failed (%s)", _probe_error_label(exc))
         return {
             "channel": "sns",
             "sent": False,
@@ -106,7 +115,7 @@ def create_evidence_upload_url(delivery_id: str, filename: str, content_type: st
             "expires_in_seconds": 300,
         }
     except Exception as exc:
-        logger.warning("S3 presigned URL generation failed: %s", exc)
+        logger.warning("S3 presigned URL generation failed (%s)", _probe_error_label(exc))
         raise ServiceUnavailableError("Failed to generate Amazon S3 upload URL. Verify bucket configuration and IAM permissions.") from exc
 
 
@@ -114,10 +123,79 @@ def _probe_error_label(exc: Exception) -> str:
     code = None
     response = getattr(exc, "response", None)
     if isinstance(response, dict):
-        code = response.get("Error", {}).get("Code")
+        error_info = response.get("Error")
+        if isinstance(error_info, dict):
+            raw_code = error_info.get("Code")
+            if isinstance(raw_code, str) and raw_code.strip():
+                code = raw_code.strip()[:64]
     if code:
         return f"AWS error: {code}"
     return type(exc).__name__
+
+
+def clear_qr_secret_cache() -> None:
+    """Clear the cached QR signing secret (used in tests or forced refresh)."""
+    with _QR_SECRET_CACHE_LOCK:
+        _QR_SECRET_CACHE.clear()
+
+
+def get_qr_signing_secret(secret_arn: str | None = None) -> str:
+    """Retrieve and cache the Proof of Warmth HMAC signing secret.
+
+    - In PRODUCTION: requires a valid AWS Secrets Manager ARN in ``QR_SIGNING_SECRET_ARN``
+      and fails closed (``ServiceUnavailableError``) if missing, malformed, or unreachable.
+      Never falls back to ``DEFAULT_LOCAL_QR_SECRET``.
+    - In DEMO mode: uses ``QR_SIGNING_SECRET_ARN`` if explicitly provided, otherwise
+      uses local ``QR_SIGNING_SECRET`` or ``DEFAULT_LOCAL_QR_SECRET`` without calling AWS.
+    """
+    settings = get_settings()
+    arn = (secret_arn if secret_arn is not None else settings.qr_secret_arn).strip()
+
+    if not arn:
+        if settings.is_production:
+            logger.warning("QR signing secret ARN is not configured in PRODUCTION")
+            raise ServiceUnavailableError("QR signing secret configuration is unavailable.")
+        local_secret = settings.qr_secret.strip()
+        return local_secret if local_secret else DEFAULT_LOCAL_QR_SECRET
+
+    if not arn.startswith("arn:aws:secretsmanager:"):
+        logger.warning("QR signing secret ARN format is invalid")
+        raise ServiceUnavailableError("QR signing secret configuration is invalid.")
+
+    cache_key = (arn, settings.aws_region)
+    with _QR_SECRET_CACHE_LOCK:
+        cached = _QR_SECRET_CACHE.get(cache_key)
+        if cached:
+            return cached
+
+    try:
+        import boto3
+
+        client = boto3.client("secretsmanager", region_name=settings.aws_region)
+        resp = client.get_secret_value(SecretId=arn)
+    except Exception as exc:
+        logger.warning("Secrets Manager QR secret retrieval failed (%s)", _probe_error_label(exc))
+        raise ServiceUnavailableError(
+            "Unable to retrieve QR signing secret from AWS Secrets Manager."
+        ) from exc
+
+    if not isinstance(resp, dict):
+        logger.warning("Secrets Manager QR secret response was malformed")
+        raise ServiceUnavailableError("QR signing secret response was malformed.")
+
+    raw_secret = resp.get("SecretString")
+    if not isinstance(raw_secret, str):
+        logger.warning("Secrets Manager QR secret response missing valid SecretString")
+        raise ServiceUnavailableError("QR signing secret is missing or malformed.")
+
+    cleaned_secret = raw_secret.strip()
+    if len(cleaned_secret) < MIN_QR_SECRET_LENGTH or cleaned_secret == DEFAULT_LOCAL_QR_SECRET:
+        logger.warning("Secrets Manager QR secret did not satisfy strength requirements")
+        raise ServiceUnavailableError("QR signing secret does not satisfy security requirements.")
+
+    with _QR_SECRET_CACHE_LOCK:
+        _QR_SECRET_CACHE[cache_key] = cleaned_secret
+    return cleaned_secret
 
 
 def _probe_dynamodb(table_name: str, region: str) -> tuple[str, str]:
@@ -131,8 +209,9 @@ def _probe_dynamodb(table_name: str, region: str) -> tuple[str, str]:
             return "connected", f"Table '{table_name}' is ACTIVE"
         return "configured", f"Table '{table_name}' status: {table_status}"
     except Exception as exc:
-        logger.warning("DynamoDB health probe failed: %s", exc)
-        return "unavailable", f"DynamoDB unreachable ({_probe_error_label(exc)})"
+        error_label = _probe_error_label(exc)
+        logger.warning("DynamoDB health probe failed (%s)", error_label)
+        return "unavailable", f"DynamoDB unreachable ({error_label})"
 
 
 def _probe_cognito(user_pool_id: str, region: str) -> tuple[str, str]:
@@ -144,20 +223,9 @@ def _probe_cognito(user_pool_id: str, region: str) -> tuple[str, str]:
         pool_name = resp.get("UserPool", {}).get("Name", user_pool_id)
         return "connected", f"User Pool '{pool_name}' reachable"
     except Exception as exc:
-        logger.warning("Cognito health probe failed: %s", exc)
-        return "unavailable", f"Cognito unreachable ({_probe_error_label(exc)})"
-
-
-def _probe_s3(bucket: str, region: str) -> tuple[str, str]:
-    try:
-        import boto3
-
-        client = boto3.client("s3", region_name=region)
-        client.head_bucket(Bucket=bucket)
-        return "connected", f"Bucket '{bucket}' accessible"
-    except Exception as exc:
-        logger.warning("S3 health probe failed: %s", exc)
-        return "unavailable", f"S3 bucket unreachable ({_probe_error_label(exc)})"
+        error_label = _probe_error_label(exc)
+        logger.warning("Cognito health probe failed (%s)", error_label)
+        return "unavailable", f"Cognito unreachable ({error_label})"
 
 
 def _probe_sns(topic_arn: str, region: str) -> tuple[str, str]:
@@ -168,9 +236,9 @@ def _probe_sns(topic_arn: str, region: str) -> tuple[str, str]:
         client.get_topic_attributes(TopicArn=topic_arn)
         return "connected", "SNS topic reachable"
     except Exception as exc:
-        logger.warning("SNS health probe failed: %s", exc)
-        return "unavailable", f"SNS topic unreachable ({_probe_error_label(exc)})"
-
+        error_label = _probe_error_label(exc)
+        logger.warning("SNS health probe failed (%s)", error_label)
+        return "unavailable", f"SNS topic unreachable ({error_label})"
 
 def get_integration_status(probe_live: bool = False) -> dict[str, Any]:
     """Report actual runtime environment mode and honest AWS service health (no secrets).
@@ -214,20 +282,22 @@ def get_integration_status(probe_live: bool = False) -> dict[str, Any]:
         cog_status, cog_detail = "local_demo", "Local role authentication (disabled in PRODUCTION)"
         cog_mode = "Demo Role Auth (DEMO)"
 
-    # S3
+    # S3: configured status only; no bucket-list permission required
     if settings.s3_bucket:
-        if probe_live:
-            s3_status, s3_detail = _probe_s3(settings.s3_bucket, settings.aws_region)
-        else:
-            s3_status, s3_detail = "configured", f"Bucket '{settings.s3_bucket}' configured (not yet probed)"
+        s3_status = "configured"
+        s3_detail = (
+            f"Bucket '{settings.s3_bucket}' configured; "
+            "live connectivity not probed (least-privilege mode)"
+        )
         s3_mode = "Amazon S3 Presigned Uploads"
     elif is_prod:
-        s3_status, s3_detail = "unverified", "S3_BUCKET not configured; photo uploads unavailable"
+        s3_status = "unverified"
+        s3_detail = "S3_BUCKET not configured; photo uploads unavailable"
         s3_mode = "Amazon S3 (Not Configured)"
     else:
-        s3_status, s3_detail = "local_demo", "Local stub active in DEMO mode"
+        s3_status = "local_demo"
+        s3_detail = "Local stub active in DEMO mode"
         s3_mode = "Local Stub (DEMO)"
-
     # SNS
     if settings.sns_topic_arn:
         if probe_live:

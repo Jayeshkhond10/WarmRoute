@@ -21,13 +21,32 @@ Parameters:
     Description: Always use 'cognito' in production
   CorsOrigin:
     Type: String
-    Default: '*'
-    Description: Allowed CORS origin (set to Amplify domain in production)
-  QrSigningSecret:
+    Default: https://frontend-tau-rust-12.vercel.app
+    Description: Allowed CORS origin (set to exact frontend domain in production; never '*' in prod)
+  CognitoDomainPrefix:
     Type: String
-    NoEcho: true
-    MinLength: 16
-    Description: Secret used for HMAC-signing Proof of Warmth QR tokens (no PII in QR codes)
+    Default: ''
+    AllowedPattern: '^$|^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$'
+    ConstraintDescription: >
+      Leave blank for an account/region/environment default prefix, or provide a globally unique
+      lowercase alphanumeric/hyphen prefix (3-63 chars; cannot contain aws, amazon, or cognito).
+    Description: Optional globally unique Cognito Hosted UI domain prefix
+
+Conditions:
+  HasCustomCognitoDomainPrefix: !Not [!Equals [!Ref CognitoDomainPrefix, '']]
+  IsProduction: !Equals [!Ref Environment, prod]
+
+Rules:
+  ProdMustUseCognito:
+    RuleCondition: !Equals [!Ref Environment, prod]
+    Assertions:
+      - Assert: !Equals [!Ref AuthMode, cognito]
+        AssertDescription: AuthMode must be 'cognito' when Environment is 'prod'.
+  ProdMustRestrictCors:
+    RuleCondition: !Equals [!Ref Environment, prod]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref CorsOrigin, '*']]
+        AssertDescription: CorsOrigin must be an explicit frontend origin (not '*') when Environment is 'prod'.
 
 Globals:
   Function:
@@ -49,15 +68,7 @@ Globals:
         COGNITO_CLIENT_ID: !Ref WarmRouteUserPoolClient
         S3_BUCKET: !Ref EvidenceBucket
         SNS_TOPIC_ARN: !Ref OperationsTopic
-        QR_SIGNING_SECRET: !Ref QrSigningSecret
-
-
-Rules:
-  ProdMustUseCognito:
-    RuleCondition: !Equals [!Ref Environment, prod]
-    Assertions:
-      - Assert: !Equals [!Ref AuthMode, cognito]
-        AssertDescription: AuthMode must be 'cognito' when Environment is 'prod'.
+        QR_SIGNING_SECRET_ARN: !Ref QrSigningSecret
 
 Resources:
   # ---------------------------------------------------------------------------
@@ -65,6 +76,8 @@ Resources:
   # ---------------------------------------------------------------------------
   WarmRouteTable:
     Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
     Properties:
       TableName: !Sub warmroute-${Environment}-main
       BillingMode: PAY_PER_REQUEST
@@ -109,7 +122,7 @@ Resources:
             ProjectionType: ALL
 
   # ---------------------------------------------------------------------------
-  # 2. Amazon Cognito (Auth + Role-Based Groups)
+  # 2. Amazon Cognito (Auth + Hosted UI OAuth2/PKCE + Role-Based Groups)
   # ---------------------------------------------------------------------------
   WarmRouteUserPool:
     Type: AWS::Cognito::UserPool
@@ -143,11 +156,38 @@ Resources:
       ClientName: !Sub warmroute-${Environment}-web
       UserPoolId: !Ref WarmRouteUserPool
       GenerateSecret: false
+      PreventUserExistenceErrors: ENABLED
       ExplicitAuthFlows:
         - ALLOW_USER_SRP_AUTH
         - ALLOW_REFRESH_TOKEN_AUTH
       SupportedIdentityProviders:
         - COGNITO
+      AllowedOAuthFlowsUserPoolClient: true
+      AllowedOAuthFlows:
+        - code
+      AllowedOAuthScopes:
+        - openid
+        - email
+        - profile
+      CallbackURLs: !If
+        - IsProduction
+        - - https://frontend-tau-rust-12.vercel.app
+        - - https://frontend-tau-rust-12.vercel.app
+          - http://localhost:5173
+      LogoutURLs: !If
+        - IsProduction
+        - - https://frontend-tau-rust-12.vercel.app
+        - - https://frontend-tau-rust-12.vercel.app
+          - http://localhost:5173
+
+  WarmRouteUserPoolDomain:
+    Type: AWS::Cognito::UserPoolDomain
+    Properties:
+      Domain: !If
+        - HasCustomCognitoDomainPrefix
+        - !Ref CognitoDomainPrefix
+        - !Sub warmroute-${AWS::AccountId}-${AWS::Region}-${Environment}
+      UserPoolId: !Ref WarmRouteUserPool
 
   AdminGroup:
     Type: AWS::Cognito::UserPoolGroup
@@ -186,6 +226,8 @@ Resources:
   # ---------------------------------------------------------------------------
   EvidenceBucket:
     Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
     Properties:
       BucketName: !Sub warmroute-${Environment}-evidence-${AWS::AccountId}
       PublicAccessBlockConfiguration:
@@ -209,12 +251,23 @@ Resources:
             MaxAge: 300
 
   # ---------------------------------------------------------------------------
-  # 4. Amazon SNS (Operational Alerts)
+  # 4. Amazon SNS (Operational Alerts) & AWS Secrets Manager (QR Signing Key)
   # ---------------------------------------------------------------------------
   OperationsTopic:
     Type: AWS::SNS::Topic
     Properties:
       TopicName: !Sub warmroute-${Environment}-alerts
+
+  QrSigningSecret:
+    Type: AWS::SecretsManager::Secret
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Name: !Sub ${AWS::StackName}-${Environment}-qr-signing-secret
+      Description: Cryptographically random HMAC-SHA256 signing secret for WarmRoute Proof of Warmth QR tokens
+      GenerateSecretString:
+        PasswordLength: 64
+        ExcludePunctuation: true
 
   # ---------------------------------------------------------------------------
   # 5. Amazon API Gateway HTTP API (Rate-Limited + Cognito JWT Authorizer)
@@ -278,17 +331,17 @@ Resources:
                 - s3:PutObject
                 - s3:GetObject
               Resource: !Sub ${EvidenceBucket.Arn}/evidence/*
-            - Sid: EvidenceBucketHealthProbe
-              Effect: Allow
-              Action:
-                - s3:ListBucket
-              Resource: !GetAtt EvidenceBucket.Arn
             - Sid: PublishAlertsAndProbeTopic
               Effect: Allow
               Action:
                 - sns:Publish
                 - sns:GetTopicAttributes
               Resource: !Ref OperationsTopic
+            - Sid: ReadQrSigningSecretOnly
+              Effect: Allow
+              Action:
+                - secretsmanager:GetSecretValue
+              Resource: !Ref QrSigningSecret
       Events:
         HealthCheck:
           Type: HttpApi
@@ -344,7 +397,7 @@ Resources:
 
 Outputs:
   ApiBaseUrl:
-    Description: API Gateway HTTP API endpoint URL
+    Description: API Gateway HTTP API endpoint URL (append /api for VITE_API_BASE_URL)
     Value: !Sub https://${WarmRouteHttpApi}.execute-api.${AWS::Region}.amazonaws.com/${Environment}
   DynamoDbTableName:
     Description: DynamoDB table name
@@ -355,6 +408,12 @@ Outputs:
   CognitoClientId:
     Description: Cognito App Client ID
     Value: !Ref WarmRouteUserPoolClient
+  CognitoHostedUiDomain:
+    Description: Cognito Hosted UI domain URL (use for VITE_COGNITO_DOMAIN)
+    Value: !If
+      - HasCustomCognitoDomainPrefix
+      - !Sub https://${CognitoDomainPrefix}.auth.${AWS::Region}.amazoncognito.com
+      - !Sub https://warmroute-${AWS::AccountId}-${AWS::Region}-${Environment}.auth.${AWS::Region}.amazoncognito.com
   EvidenceBucketName:
     Description: S3 bucket for delivery evidence photos
     Value: !Ref EvidenceBucket
