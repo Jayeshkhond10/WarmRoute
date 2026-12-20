@@ -207,7 +207,7 @@ sam deploy --config-env prod --parameter-overrides "Environment=prod AuthMode=co
 
 ---
 
-## Operational Transparency
+## Operational Transparency:
 
 - **Settings → AWS Cloud Integration Status** distinguishes `Connected` (successfully probed), `Configured` (configuration present but not live-probed), `Unavailable` (failed or missing required configuration), `Unverified` (optional or unverified production integration), and `Local Demo`.
 - RouteWise explicitly documents that it uses a greedy proximity-grouping heuristic and does not claim globally optimal vehicle routing.
