@@ -1,7 +1,7 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Transform: AWS::Serverless-2016-10-31
 Description: >
-  WarmRoute — Winter Relief & Humanitarian Logistics Platform
+  WarmRoute â€” Winter Relief & Humanitarian Logistics Platform
   (AWS Bharat Builds Tour - Winter Hacks 2026)
 
 Parameters:
@@ -53,7 +53,7 @@ Globals:
     Runtime: python3.12
     Timeout: 20
     MemorySize: 256
-    Tracing: Active
+    Tracing: PassThrough
     Environment:
       Variables:
         APP_MODE: PRODUCTION

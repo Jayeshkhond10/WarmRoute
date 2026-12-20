@@ -10,10 +10,16 @@ from __future__ import annotations
 import json
 import logging
 import re
+from pathlib import PurePosixPath
 from typing import Any
 
 from common.auth import AuthUser, authenticate, require_roles
-from common.aws_services import create_evidence_upload_url, get_integration_status, publish_notification
+from common.aws_services import (
+    ALLOWED_IMAGE_CONTENT_TYPES,
+    create_evidence_upload_url,
+    get_integration_status,
+    publish_notification,
+)
 from common.config import (
     ALLOWED_DELIVERY_TRANSITIONS,
     DEFAULT_NEED_FRESH_HOURS,
@@ -36,6 +42,7 @@ from common.validation import (
     require_non_negative_int,
     require_positive_int,
     require_urgency,
+    sanitize_filename,
     sanitize_text,
     validate_coordinates,
     validate_scoring_weights,
@@ -47,6 +54,42 @@ from warmmatch.need_fresh import evaluate_freshness
 from warmmatch.route_wise import group_delivery_routes
 
 logger = logging.getLogger("warmroute.api")
+
+
+_CONTROL_CHARS_ANY_RE = re.compile(r"[\x00-\x1f\x7f]")
+_ALLOWED_EVIDENCE_EXTENSIONS = frozenset(ALLOWED_IMAGE_CONTENT_TYPES.values()) | {".jpeg"}
+
+
+def _validate_evidence_key(delivery_id: str, raw_key: Any) -> str | None:
+    """Validate optional S3 evidence object key strictly scoped to ``evidence/{delivery_id}/``."""
+    if raw_key is None or raw_key == "":
+        return None
+    if not isinstance(raw_key, str):
+        raise ValidationError("evidence_key must be a string")
+    if len(raw_key) > 200:
+        raise ValidationError("evidence_key must be at most 200 characters")
+    if raw_key != raw_key.strip() or _CONTROL_CHARS_ANY_RE.search(raw_key):
+        raise ValidationError("Invalid characters in evidence_key")
+    if "\\" in raw_key or "://" in raw_key or "?" in raw_key or "#" in raw_key or "%" in raw_key:
+        raise ValidationError("Invalid evidence_key format")
+
+    prefix = f"evidence/{delivery_id}/"
+    if not raw_key.startswith(prefix):
+        raise ValidationError("evidence_key must belong to this delivery")
+
+    filename = raw_key[len(prefix):]
+    if not filename or "/" in filename or ".." in filename:
+        raise ValidationError("Invalid evidence_key path")
+
+    sanitized = sanitize_filename(filename)
+    if sanitized != filename:
+        raise ValidationError("Invalid evidence_key filename")
+
+    ext = PurePosixPath(filename).suffix.lower()
+    if ext not in _ALLOWED_EVIDENCE_EXTENSIONS:
+        raise ValidationError("Unsupported evidence image file extension")
+
+    return f"{prefix}{filename}"
 
 
 def _extract_method_and_path(event: dict[str, Any]) -> tuple[str, str]:
@@ -1059,7 +1102,7 @@ def _handle_deliveries(method: str, path: str, body: dict[str, Any], params: dic
             raise NotFoundError(f"Delivery {delivery_id} not found")
         if user.role == "volunteer" and raw.get("volunteer_id") != user.user_id:
             raise ForbiddenError("Only the assigned volunteer can confirm delivery")
-        if user.role == "shelter" and user.shelter_id and raw.get("shelter_id") != user.shelter_id:
+        if user.role == "shelter" and (not user.shelter_id or raw.get("shelter_id") != user.shelter_id):
             raise ForbiddenError("Shelters can only confirm their own incoming deliveries")
 
         token = sanitize_text(body.get("qr_token"), "qr_token", max_length=120)
@@ -1067,7 +1110,7 @@ def _handle_deliveries(method: str, path: str, body: dict[str, Any], params: dic
             raise ValidationError("Invalid Proof of Warmth QR token for this delivery")
 
         note = sanitize_text(body.get("note", "Supplies inspected and confirmed received."), "note", max_length=250, required=False)
-        evidence_key = sanitize_text(body.get("evidence_key", ""), "evidence_key", max_length=200, required=False) or None
+        evidence_key = _validate_evidence_key(delivery_id, body.get("evidence_key"))
         ts = now_iso()
         verification = {
             "method": "QR_TOKEN",
@@ -1098,8 +1141,13 @@ def _handle_deliveries(method: str, path: str, body: dict[str, Any], params: dic
     if m_ev and method == "POST":
         require_roles(user, ("volunteer", "shelter", "admin"))
         delivery_id = m_ev.group(1)
-        if not store.get_item(f"DELIVERY#{delivery_id}", "META"):
+        raw = store.get_item(f"DELIVERY#{delivery_id}", "META")
+        if not raw:
             raise NotFoundError(f"Delivery {delivery_id} not found")
+        if user.role == "volunteer" and raw.get("volunteer_id") != user.user_id:
+            raise ForbiddenError("Only the assigned volunteer can request an evidence upload URL")
+        if user.role == "shelter" and (not user.shelter_id or raw.get("shelter_id") != user.shelter_id):
+            raise ForbiddenError("Shelters can only request evidence upload URLs for their own deliveries")
         filename = sanitize_text(body.get("filename"), "filename", max_length=120)
         content_type = sanitize_text(body.get("content_type"), "content_type", max_length=60)
         return ok(create_evidence_upload_url(delivery_id, filename, content_type))

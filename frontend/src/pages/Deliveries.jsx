@@ -94,11 +94,21 @@ export default function Deliveries() {
         });
         evidenceKey = up.object_key || '';
         if (up.mode === 's3_presigned' && up.upload_url) {
-          await fetch(up.upload_url, {
-            method: 'PUT',
-            headers: { 'Content-Type': evidenceFile.type || 'image/jpeg' },
-            body: evidenceFile,
-          });
+          let uploadRes;
+          try {
+            uploadRes = await fetch(up.upload_url, {
+              method: 'PUT',
+              headers: { 'Content-Type': evidenceFile.type || 'image/jpeg' },
+              body: evidenceFile,
+            });
+          } catch {
+            throw new Error('Network error while uploading delivery evidence photo. Delivery was not verified.');
+          }
+          if (!uploadRes.ok) {
+            throw new Error(
+              `Evidence photo upload failed (HTTP ${uploadRes.status}). Please retry before verifying delivery.`
+            );
+          }
         }
       }
 

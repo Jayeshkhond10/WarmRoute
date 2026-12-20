@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import uuid
 from typing import Any
 
 from .config import (
@@ -80,7 +81,7 @@ def create_evidence_upload_url(delivery_id: str, filename: str, content_type: st
     if content_type not in ALLOWED_IMAGE_CONTENT_TYPES:
         raise ValidationError("Only JPEG, PNG, or WebP images are accepted for delivery evidence.")
     safe_name = sanitize_filename(filename)
-    key = f"evidence/{delivery_id}/{safe_name}"
+    key = f"evidence/{delivery_id}/{uuid.uuid4().hex}-{safe_name}"
     settings = get_settings()
 
     if not settings.s3_bucket:

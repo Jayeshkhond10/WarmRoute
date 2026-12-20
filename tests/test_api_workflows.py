@@ -3,14 +3,25 @@
 from __future__ import annotations
 
 import json
+import re
+
+import pytest
 
 from handlers.api_router import handler
 from proof_of_warmth.qr_service import generate_qr_payload, verify_qr_payload
 
 
-def _call(method: str, path: str, body=None, role: str | None = "admin", query: dict | None = None):
+def _call(
+    method: str,
+    path: str,
+    body=None,
+    role: str | None = "admin",
+    query: dict | None = None,
+    user_id: str | None = None,
+    claims: dict | None = None,
+):
     headers = {"Content-Type": "application/json"}
-    if role:
+    if role and not claims:
         headers["X-Demo-Role"] = role
     event = {
         "requestContext": {"http": {"method": method, "path": path}},
@@ -19,6 +30,10 @@ def _call(method: str, path: str, body=None, role: str | None = "admin", query: 
         "queryStringParameters": query or {},
         "body": json.dumps(body) if body is not None else "",
     }
+    if user_id:
+        event["headers"]["X-Demo-User-ID"] = user_id
+    if claims:
+        event["requestContext"]["authorizer"] = {"jwt": {"claims": claims}}
     resp = handler(event, None)
     return resp["statusCode"], json.loads(resp["body"]) if resp["body"] else {}
 
@@ -179,3 +194,211 @@ def test_stale_request_blocked_on_approve_until_reconfirmed(seeded_store):
     )
     assert status == 201
     assert ok_alloc["allocation"]["allocated_qty"] == 10
+
+
+def test_evidence_upload_url_ownership_authorization(seeded_store):
+    payload = {"filename": "proof.jpg", "content_type": "image/jpeg"}
+    key_pattern = re.compile(r"^evidence/DEL-4001/[0-9a-f]{32}-proof\.jpg$")
+
+    # Admin can request an evidence upload URL for DEL-4001.
+    status, data = _call("POST", "/api/deliveries/DEL-4001/evidence-url", body=payload, role="admin")
+    assert status == 200
+    assert data["mode"] == "local_stub"
+    assert key_pattern.match(data["object_key"])
+    first_key = data["object_key"]
+
+    # Assigned volunteer USR-VOL-001 can request one for DEL-4001 and gets a distinct object key.
+    status, data = _call(
+        "POST",
+        "/api/deliveries/DEL-4001/evidence-url",
+        body=payload,
+        role="volunteer",
+        user_id="USR-VOL-001",
+    )
+    assert status == 200
+    assert key_pattern.match(data["object_key"])
+    assert data["object_key"] != first_key
+
+    # A different volunteer ID is rejected for DEL-4001.
+    status, err = _call(
+        "POST",
+        "/api/deliveries/DEL-4001/evidence-url",
+        body=payload,
+        role="volunteer",
+        user_id="USR-VOL-999",
+    )
+    assert status == 403
+    assert err["error"] == "FORBIDDEN"
+
+    # Volunteer is rejected for unassigned delivery DEL-4002.
+    status, err = _call(
+        "POST",
+        "/api/deliveries/DEL-4002/evidence-url",
+        body=payload,
+        role="volunteer",
+        user_id="USR-VOL-001",
+    )
+    assert status == 403
+    assert err["error"] == "FORBIDDEN"
+
+    # Shelter SHL-001 can request one for DEL-4001.
+    status, data = _call("POST", "/api/deliveries/DEL-4001/evidence-url", body=payload, role="shelter")
+    assert status == 200
+    assert key_pattern.match(data["object_key"])
+
+    # Shelter SHL-001 is rejected for delivery DEL-4002 belonging to another shelter.
+    status, err = _call("POST", "/api/deliveries/DEL-4002/evidence-url", body=payload, role="shelter")
+    assert status == 403
+    assert err["error"] == "FORBIDDEN"
+
+    # Donor is rejected.
+    status, err = _call("POST", "/api/deliveries/DEL-4001/evidence-url", body=payload, role="donor")
+    assert status == 403
+    assert err["error"] == "FORBIDDEN"
+
+
+def test_evidence_upload_presigned_key_matches_signed_key_and_is_unique(monkeypatch):
+    from common.aws_services import create_evidence_upload_url
+
+    monkeypatch.setenv("S3_BUCKET", "warmroute-test-bucket")
+    monkeypatch.setenv("AWS_REGION", "ap-south-1")
+    captured_keys = []
+
+    class _FakeS3:
+        def generate_presigned_url(self, ClientMethod, Params, ExpiresIn):
+            assert ClientMethod == "put_object"
+            assert Params["Bucket"] == "warmroute-test-bucket"
+            assert Params["ContentType"] == "image/png"
+            assert ExpiresIn == 300
+            captured_keys.append(Params["Key"])
+            return f"https://s3.example/{Params['Key']}?sig=test"
+
+    import boto3
+
+    monkeypatch.setattr(boto3, "client", lambda service, **kw: _FakeS3())
+
+    res1 = create_evidence_upload_url("DEL-4001", "receipt.png", "image/png")
+    res2 = create_evidence_upload_url("DEL-4001", "receipt.png", "image/png")
+
+    assert res1["mode"] == "s3_presigned"
+    assert res1["object_key"] == captured_keys[0]
+    assert res2["object_key"] == captured_keys[1]
+    assert res1["object_key"] != res2["object_key"]
+    assert re.match(r"^evidence/DEL-4001/[0-9a-f]{32}-receipt\.png$", res1["object_key"])
+
+
+def test_qr_verify_shelter_ownership_strict_validation(seeded_store):
+    qr_token = generate_qr_payload("DEL-4001")
+
+    # Shelter without custom:shelter_id is rejected.
+    status, err = _call(
+        "POST",
+        "/api/deliveries/DEL-4001/verify",
+        body={"qr_token": qr_token},
+        claims={"sub": "shl-no-id", "name": "Unbound Shelter", "cognito:groups": ["shelter"]},
+    )
+    assert status == 403
+    assert err["error"] == "FORBIDDEN"
+
+    # Shelter with mismatched shelter_id is rejected.
+    status, err = _call(
+        "POST",
+        "/api/deliveries/DEL-4001/verify",
+        body={"qr_token": qr_token},
+        claims={
+            "sub": "shl-other",
+            "name": "Other Shelter",
+            "cognito:groups": ["shelter"],
+            "custom:shelter_id": "SHL-999",
+        },
+    )
+    assert status == 403
+    assert err["error"] == "FORBIDDEN"
+
+    # Donor remains forbidden.
+    status, err = _call("POST", "/api/deliveries/DEL-4001/verify", body={"qr_token": qr_token}, role="donor")
+    assert status == 403
+    assert err["error"] == "FORBIDDEN"
+
+
+@pytest.mark.parametrize(
+    "bad_key",
+    [
+        "evidence/DEL-4002/proof.jpg",
+        "evidence/DEL-4001/../DEL-4002/proof.jpg",
+        "evidence/DEL-4001/nested/proof.jpg",
+        "evidence/DEL-4001/proof.jpg\\..\\secret.png",
+        "evidence/DEL-4001/proof.jpg\n",
+        "evidence/DEL-4001/proof\x00.png",
+        "evidence/DEL-4001/proof%2e%2e.jpg",
+        "https://bucket.s3.amazonaws.com/evidence/DEL-4001/proof.jpg",
+        "other-prefix/DEL-4001/proof.jpg",
+        "evidence/DEL-4001/proof.pdf",
+        "evidence/DEL-4001/script.svg",
+        "evidence/DEL-4001/bad name.jpg",
+        "evidence/DEL-4001/.jpg",
+        "evidence/DEL-4001/..jpg",
+    ],
+)
+def test_qr_verify_rejects_invalid_evidence_keys(seeded_store, bad_key):
+    qr_token = generate_qr_payload("DEL-4001")
+    status, err = _call(
+        "POST",
+        "/api/deliveries/DEL-4001/verify",
+        body={"qr_token": qr_token, "evidence_key": bad_key},
+        role="shelter",
+    )
+    assert status == 400
+    assert err["error"] == "VALIDATION_ERROR"
+
+
+def test_qr_verify_accepts_valid_and_empty_evidence_keys(seeded_store):
+    # Case 1: Empty evidence key remains valid (DEL-4001 -> SHL-001).
+    qr_token_1 = generate_qr_payload("DEL-4001")
+    status, delivered = _call(
+        "POST",
+        "/api/deliveries/DEL-4001/verify",
+        body={"qr_token": qr_token_1, "evidence_key": ""},
+        role="shelter",
+    )
+    assert status == 200
+    assert delivered["status"] == "DELIVERED"
+    assert delivered["verification"]["evidence_key"] is None
+
+    # Case 2: Valid evidence key for the delivery is accepted (DEL-4002 claimed -> picked up -> verified).
+    status, _ = _call("POST", "/api/deliveries/DEL-4002/accept", body={}, role="volunteer", user_id="USR-VOL-001")
+    assert status == 200
+    status, _ = _call(
+        "POST",
+        "/api/deliveries/DEL-4002/status",
+        body={"status": "PICKED_UP"},
+        role="volunteer",
+        user_id="USR-VOL-001",
+    )
+    assert status == 200
+    status, upload = _call(
+        "POST",
+        "/api/deliveries/DEL-4002/evidence-url",
+        body={"filename": "handoff.webp", "content_type": "image/webp"},
+        role="volunteer",
+        user_id="USR-VOL-001",
+    )
+    assert status == 200
+    valid_key = upload["object_key"]
+
+    qr_token_2 = generate_qr_payload("DEL-4002")
+    status, delivered2 = _call(
+        "POST",
+        "/api/deliveries/DEL-4002/verify",
+        body={"qr_token": qr_token_2, "evidence_key": valid_key},
+        claims={
+            "sub": "shl-2",
+            "name": "Seva Sadan Lead",
+            "cognito:groups": ["shelter"],
+            "custom:shelter_id": "SHL-002",
+        },
+    )
+    assert status == 200
+    assert delivered2["status"] == "DELIVERED"
+    assert delivered2["verification"]["evidence_key"] == valid_key
+    assert "http" not in str(delivered2["verification"]["evidence_key"])
