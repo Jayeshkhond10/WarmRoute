@@ -1,0 +1,67 @@
+# Dependencies
+node_modules/
+frontend/dist/
+.venv/
+backend/.deps/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Environment & Secrets
+.env
+.env.local
+.env.*.local
+frontend/.env
+frontend/.env.local
+*.pem
+*.key
+credentials.json
+
+# AWS SAM / Build artifacts
+.aws-sam/
+packaged.yaml
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+credentials.json
+secrets.json
+
+# AWS credentials and configuration
+.aws/
+.sam/
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Frontend dependencies and builds
+node_modules/
+frontend/dist/
+
+# Local databases
+*.sqlite
+*.sqlite3
+*.db
+
+# AWS SAM build files
+.aws-sam/
+packaged.yaml

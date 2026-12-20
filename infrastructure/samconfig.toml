@@ -1,0 +1,17 @@
+version = 0.1
+
+[dev.deploy.parameters]
+stack_name = "warmroute-dev"
+region = "ap-south-1"
+capabilities = "CAP_IAM"
+confirm_changeset = true
+resolve_s3 = true
+parameter_overrides = "Environment=dev AuthMode=cognito CorsOrigin=http://localhost:5173"
+
+[prod.deploy.parameters]
+stack_name = "warmroute-prod"
+region = "ap-south-1"
+capabilities = "CAP_IAM"
+confirm_changeset = true
+resolve_s3 = true
+parameter_overrides = "Environment=prod AuthMode=cognito"

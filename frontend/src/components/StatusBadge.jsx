@@ -1,0 +1,45 @@
+const STATUS_MAP = {
+  AVAILABLE: { cls: 'badge-green', label: 'Available' },
+  PARTIALLY_ALLOCATED: { cls: 'badge-blue', label: 'Partially Allocated' },
+  ALLOCATED: { cls: 'badge-blue', label: 'Allocated' },
+  RESERVED: { cls: 'badge-orange', label: 'Reserved' },
+  DELIVERED: { cls: 'badge-green', label: 'Delivered' },
+  FULFILLED: { cls: 'badge-green', label: 'Fulfilled' },
+  EXHAUSTED: { cls: 'badge-neutral', label: 'Exhausted' },
+  CANCELLED: { cls: 'badge-red', label: 'Cancelled' },
+  REJECTED: { cls: 'badge-red', label: 'Rejected' },
+  APPROVED: { cls: 'badge-green', label: 'Approved' },
+  OPEN: { cls: 'badge-blue', label: 'Open' },
+  CRITICAL: { cls: 'badge-red', label: 'Critical' },
+  HIGH: { cls: 'badge-orange', label: 'High' },
+  MEDIUM: { cls: 'badge-blue', label: 'Medium' },
+  LOW: { cls: 'badge-neutral', label: 'Low' },
+  PENDING: { cls: 'badge-neutral', label: 'Pending' },
+  READY_FOR_PICKUP: { cls: 'badge-blue', label: 'Ready for Pickup' },
+  PICKED_UP: { cls: 'badge-orange', label: 'Picked Up' },
+  IN_TRANSIT: { cls: 'badge-orange', label: 'In Transit' },
+  VERIFIED: { cls: 'badge-green', label: 'Verified' },
+  PENDING_REVIEW: { cls: 'badge-orange', label: 'Pending Review' },
+  SUSPENDED: { cls: 'badge-red', label: 'Suspended' },
+  ACTIVE: { cls: 'badge-green', label: 'Active' },
+  INACTIVE: { cls: 'badge-neutral', label: 'Inactive' },
+  CONNECTED: { cls: 'badge-green', label: 'Connected' },
+  HEALTHY: { cls: 'badge-green', label: 'Operational' },
+  CONFIGURED: { cls: 'badge-blue', label: 'Configured' },
+  DEGRADED: { cls: 'badge-orange', label: 'Degraded' },
+  UNVERIFIED: { cls: 'badge-orange', label: 'Unverified' },
+  UNAVAILABLE: { cls: 'badge-red', label: 'Unavailable' },
+  LOCAL_DEMO: { cls: 'badge-neutral', label: 'Local Demo' },
+  FRESH: { cls: 'badge-green', label: 'Fresh' },
+  AGING: { cls: 'badge-orange', label: 'Aging' },
+  STALE: { cls: 'badge-red', label: 'Needs Reconfirm' },
+  RECOMMENDED_FULL: { cls: 'badge-green', label: 'Full Match' },
+  RECOMMENDED_PARTIAL: { cls: 'badge-orange', label: 'Partial Match' },
+  DEFERRED_NO_STOCK: { cls: 'badge-red', label: 'Deferred (No Stock)' },
+};
+
+export default function StatusBadge({ status, label }) {
+  const key = String(status || '').toUpperCase();
+  const cfg = STATUS_MAP[key] || { cls: 'badge-neutral', label: status || 'Unknown' };
+  return <span className={`badge ${cfg.cls}`}>{label || cfg.label}</span>;
+}

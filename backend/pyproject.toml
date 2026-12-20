@@ -1,0 +1,10 @@
+[project]
+name = "warmroute-backend"
+version = "1.0.0"
+description = "WarmRoute humanitarian winter relief logistics backend and WarmMatch engine"
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+testpaths = ["../tests"]
+pythonpath = ["src"]
+addopts = "-v"

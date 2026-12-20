@@ -1,0 +1,363 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  WarmRoute — Winter Relief & Humanitarian Logistics Platform
+  (AWS Bharat Builds Tour - Winter Hacks 2026)
+
+Parameters:
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues:
+      - dev
+      - prod
+    Description: Deployment environment (dev or prod)
+  AuthMode:
+    Type: String
+    Default: cognito
+    AllowedValues:
+      - cognito
+      - demo
+    Description: Always use 'cognito' in production
+  CorsOrigin:
+    Type: String
+    Default: '*'
+    Description: Allowed CORS origin (set to Amplify domain in production)
+  QrSigningSecret:
+    Type: String
+    NoEcho: true
+    MinLength: 16
+    Description: Secret used for HMAC-signing Proof of Warmth QR tokens (no PII in QR codes)
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Timeout: 20
+    MemorySize: 256
+    Tracing: Active
+    Environment:
+      Variables:
+        APP_MODE: PRODUCTION
+        ENVIRONMENT: !Ref Environment
+        DB_BACKEND: dynamodb
+        DYNAMODB_TABLE: !Ref WarmRouteTable
+        AUTH_MODE: !Ref AuthMode
+        DEMO_MODE: 'false'
+        SEED_DEMO_DATA: 'false'
+        CORS_ORIGIN: !Ref CorsOrigin
+        COGNITO_USER_POOL_ID: !Ref WarmRouteUserPool
+        COGNITO_CLIENT_ID: !Ref WarmRouteUserPoolClient
+        S3_BUCKET: !Ref EvidenceBucket
+        SNS_TOPIC_ARN: !Ref OperationsTopic
+        QR_SIGNING_SECRET: !Ref QrSigningSecret
+
+
+Rules:
+  ProdMustUseCognito:
+    RuleCondition: !Equals [!Ref Environment, prod]
+    Assertions:
+      - Assert: !Equals [!Ref AuthMode, cognito]
+        AssertDescription: AuthMode must be 'cognito' when Environment is 'prod'.
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # 1. Amazon DynamoDB (Single-Table Design with GSI1 & GSI2)
+  # ---------------------------------------------------------------------------
+  WarmRouteTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub warmroute-${Environment}-main
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification:
+        SSEEnabled: true
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      AttributeDefinitions:
+        - AttributeName: PK
+          AttributeType: S
+        - AttributeName: SK
+          AttributeType: S
+        - AttributeName: GSI1PK
+          AttributeType: S
+        - AttributeName: GSI1SK
+          AttributeType: S
+        - AttributeName: GSI2PK
+          AttributeType: S
+        - AttributeName: GSI2SK
+          AttributeType: S
+      KeySchema:
+        - AttributeName: PK
+          KeyType: HASH
+        - AttributeName: SK
+          KeyType: RANGE
+      GlobalSecondaryIndexes:
+        - IndexName: GSI1
+          KeySchema:
+            - AttributeName: GSI1PK
+              KeyType: HASH
+            - AttributeName: GSI1SK
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+        - IndexName: GSI2
+          KeySchema:
+            - AttributeName: GSI2PK
+              KeyType: HASH
+            - AttributeName: GSI2SK
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+
+  # ---------------------------------------------------------------------------
+  # 2. Amazon Cognito (Auth + Role-Based Groups)
+  # ---------------------------------------------------------------------------
+  WarmRouteUserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub warmroute-${Environment}-users
+      UsernameAttributes:
+        - email
+      AutoVerifiedAttributes:
+        - email
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 10
+          RequireLowercase: true
+          RequireUppercase: true
+          RequireNumbers: true
+          RequireSymbols: true
+      Schema:
+        - Name: organization
+          AttributeDataType: String
+          Mutable: true
+        - Name: shelter_id
+          AttributeDataType: String
+          Mutable: true
+        - Name: role
+          AttributeDataType: String
+          Mutable: true
+
+  WarmRouteUserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: !Sub warmroute-${Environment}-web
+      UserPoolId: !Ref WarmRouteUserPool
+      GenerateSecret: false
+      ExplicitAuthFlows:
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+      SupportedIdentityProviders:
+        - COGNITO
+
+  AdminGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: admin
+      Description: NGO Administrators and coordinators
+      UserPoolId: !Ref WarmRouteUserPool
+      Precedence: 1
+
+  ShelterGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: shelter
+      Description: Registered shelter managers
+      UserPoolId: !Ref WarmRouteUserPool
+      Precedence: 2
+
+  VolunteerGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: volunteer
+      Description: Verified delivery volunteers
+      UserPoolId: !Ref WarmRouteUserPool
+      Precedence: 3
+
+  DonorGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: donor
+      Description: Supply donors and CSR partners
+      UserPoolId: !Ref WarmRouteUserPool
+      Precedence: 4
+
+  # ---------------------------------------------------------------------------
+  # 3. Amazon S3 (Private Delivery Evidence Bucket)
+  # ---------------------------------------------------------------------------
+  EvidenceBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub warmroute-${Environment}-evidence-${AWS::AccountId}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      CorsConfiguration:
+        CorsRules:
+          - AllowedMethods:
+              - PUT
+              - GET
+            AllowedOrigins:
+              - !Ref CorsOrigin
+            AllowedHeaders:
+              - Content-Type
+            MaxAge: 300
+
+  # ---------------------------------------------------------------------------
+  # 4. Amazon SNS (Operational Alerts)
+  # ---------------------------------------------------------------------------
+  OperationsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub warmroute-${Environment}-alerts
+
+  # ---------------------------------------------------------------------------
+  # 5. Amazon API Gateway HTTP API (Rate-Limited + Cognito JWT Authorizer)
+  # ---------------------------------------------------------------------------
+  WarmRouteHttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: !Ref Environment
+      CorsConfiguration:
+        AllowOrigins:
+          - !Ref CorsOrigin
+        AllowHeaders:
+          - Content-Type
+          - Authorization
+        AllowMethods:
+          - GET
+          - POST
+          - PUT
+          - PATCH
+          - DELETE
+          - OPTIONS
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 100
+        ThrottlingRateLimit: 50
+      Auth:
+        Authorizers:
+          CognitoJwtAuthorizer:
+            IdentitySource: '$request.header.Authorization'
+            JwtConfiguration:
+              issuer: !Sub https://cognito-idp.${AWS::Region}.amazonaws.com/${WarmRouteUserPool}
+              audience:
+                - !Ref WarmRouteUserPoolClient
+        DefaultAuthorizer: CognitoJwtAuthorizer
+
+  # ---------------------------------------------------------------------------
+  # 6. AWS Lambda Functions (Least-Privilege IAM)
+  # ---------------------------------------------------------------------------
+  ApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub warmroute-${Environment}-api
+      CodeUri: ../backend/src
+      Handler: handlers.api_router.handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref WarmRouteTable
+        - Statement:
+            - Sid: DynamoDBHealthProbe
+              Effect: Allow
+              Action:
+                - dynamodb:DescribeTable
+              Resource: !GetAtt WarmRouteTable.Arn
+            - Sid: CognitoHealthProbe
+              Effect: Allow
+              Action:
+                - cognito-idp:DescribeUserPool
+              Resource: !GetAtt WarmRouteUserPool.Arn
+            - Sid: EvidencePresignedPutOnly
+              Effect: Allow
+              Action:
+                - s3:PutObject
+                - s3:GetObject
+              Resource: !Sub ${EvidenceBucket.Arn}/evidence/*
+            - Sid: EvidenceBucketHealthProbe
+              Effect: Allow
+              Action:
+                - s3:ListBucket
+              Resource: !GetAtt EvidenceBucket.Arn
+            - Sid: PublishAlertsAndProbeTopic
+              Effect: Allow
+              Action:
+                - sns:Publish
+                - sns:GetTopicAttributes
+              Resource: !Ref OperationsTopic
+      Events:
+        HealthCheck:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref WarmRouteHttpApi
+            Path: /health
+            Method: GET
+            Auth:
+              Authorizer: NONE
+        SystemStatus:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref WarmRouteHttpApi
+            Path: /api/system/status
+            Method: GET
+            Auth:
+              Authorizer: NONE
+        ApiProxy:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref WarmRouteHttpApi
+            Path: /api/{proxy+}
+            Method: ANY
+        CorsPreflight:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref WarmRouteHttpApi
+            Path: /api/{proxy+}
+            Method: OPTIONS
+            Auth:
+              Authorizer: NONE
+
+  # EventBridge Scheduled NeedFresh Freshness Checker
+  NeedFreshFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub warmroute-${Environment}-needfresh
+      CodeUri: ../backend/src
+      Handler: handlers.freshness_job.handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref WarmRouteTable
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt OperationsTopic.TopicName
+      Events:
+        ScheduledFreshnessCheck:
+          Type: Schedule
+          Properties:
+            Name: !Sub warmroute-${Environment}-needfresh-schedule
+            Schedule: rate(6 hours)
+            Description: Check active shelter requests for staleness and alert coordinators via SNS
+            Enabled: true
+
+Outputs:
+  ApiBaseUrl:
+    Description: API Gateway HTTP API endpoint URL
+    Value: !Sub https://${WarmRouteHttpApi}.execute-api.${AWS::Region}.amazonaws.com/${Environment}
+  DynamoDbTableName:
+    Description: DynamoDB table name
+    Value: !Ref WarmRouteTable
+  CognitoUserPoolId:
+    Description: Cognito User Pool ID
+    Value: !Ref WarmRouteUserPool
+  CognitoClientId:
+    Description: Cognito App Client ID
+    Value: !Ref WarmRouteUserPoolClient
+  EvidenceBucketName:
+    Description: S3 bucket for delivery evidence photos
+    Value: !Ref EvidenceBucket
+  SnsTopicArn:
+    Description: SNS topic ARN for operational alerts
+    Value: !Ref OperationsTopic
